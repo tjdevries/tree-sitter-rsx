@@ -23,6 +23,53 @@ enum TokenType {
   COMMENT
 };
 
+static inline bool is_space_fast(int32_t c) {
+  if (static_cast<uint32_t>(c) < 128U) {
+    return c == ' ' || (c >= '\t' && c <= '\r');
+  }
+  return iswspace(static_cast<wint_t>(c)) != 0;
+}
+
+static inline uint32_t ascii_tag_upper(uint32_t c) {
+  if (c >= 'a' && c - 'a' < 26U) {
+    return c - 32U;
+  }
+  if ((c >= 'A' && c - 'A' < 26U) ||
+      (c >= '0' && c - '0' < 10U) ||
+      c == '-' || c == ':') {
+    return c;
+  }
+  return 0U;
+}
+
+struct ScannedName {
+  char stack_buf[32];
+  string heap_buf;
+  size_t len;
+
+  ScannedName() : len(0) {}
+
+  inline void push(char c) {
+    if (len < sizeof(stack_buf)) {
+      stack_buf[len++] = c;
+    } else {
+      if (len == sizeof(stack_buf)) {
+        heap_buf.assign(stack_buf, sizeof(stack_buf));
+      }
+      heap_buf.push_back(c);
+      len++;
+    }
+  }
+
+  inline const char *data() const {
+    return len <= sizeof(stack_buf) ? stack_buf : heap_buf.data();
+  }
+
+  inline bool empty() const {
+    return len == 0;
+  }
+};
+
 struct Scanner {
   Scanner() {}
 
@@ -79,15 +126,20 @@ struct Scanner {
     }
   }
 
-  string scan_tag_name(TSLexer *lexer) {
-    string tag_name;
-    while (iswalnum(lexer->lookahead) ||
-           lexer->lookahead == '-' ||
-           lexer->lookahead == ':') {
-      tag_name += towupper(lexer->lookahead);
+  void scan_tag_name(TSLexer *lexer, ScannedName &out) {
+    for (;;) {
+      int32_t c = lexer->lookahead;
+      if (static_cast<uint32_t>(c) < 128U) {
+        uint32_t up = ascii_tag_upper(static_cast<uint32_t>(c));
+        if (up == 0U) break;
+        out.push(static_cast<char>(up));
+      } else if (iswalnum(static_cast<wint_t>(c))) {
+        out.push(static_cast<char>(towupper(static_cast<wint_t>(c))));
+      } else {
+        break;
+      }
       lexer->advance(lexer, false);
     }
-    return tag_name;
   }
 
   bool scan_comment(TSLexer *lexer) {
@@ -118,19 +170,27 @@ struct Scanner {
   }
 
   bool scan_raw_text(TSLexer *lexer) {
-    if (!tags.size()) return false;
+    if (tags.empty()) return false;
 
     lexer->mark_end(lexer);
 
-    const string &end_delimiter = tags.back().type == SCRIPT
-      ? "</SCRIPT"
-      : "</STYLE";
+    const bool is_script = tags.back().type == SCRIPT;
+    const char *end_delimiter = is_script ? "</SCRIPT" : "</STYLE";
+    const size_t delimiter_size = is_script ? 8U : 7U;
 
-    unsigned delimiter_index = 0;
+    size_t delimiter_index = 0;
     while (lexer->lookahead) {
-      if (towupper(lexer->lookahead) == end_delimiter[delimiter_index]) {
+      int32_t c = lexer->lookahead;
+      wint_t upper;
+      if (static_cast<uint32_t>(c) < 128U) {
+        uint32_t uc = static_cast<uint32_t>(c);
+        upper = (uc >= 'a' && uc <= 'z') ? (uc - 32U) : uc;
+      } else {
+        upper = towupper(static_cast<wint_t>(c));
+      }
+      if (upper == static_cast<unsigned char>(end_delimiter[delimiter_index])) {
         delimiter_index++;
-        if (delimiter_index == end_delimiter.size()) break;
+        if (delimiter_index == delimiter_size) break;
         lexer->advance(lexer, false);
       } else {
         delimiter_index = 0;
@@ -158,23 +218,28 @@ struct Scanner {
       }
     }
 
-    string tag_name = scan_tag_name(lexer);
+    ScannedName tag_name;
+    scan_tag_name(lexer, tag_name);
     if (tag_name.empty()) return false;
 
-    Tag next_tag = Tag::for_name(tag_name);
+    TagType next_type = tag_type_for_name(tag_name.data(), tag_name.len);
 
     if (is_closing_tag) {
       // The tag correctly closes the topmost element on the stack
-      if (!tags.empty() && tags.back() == next_tag) return false;
+      if (!tags.empty() && tags.back().matches(next_type, tag_name.data(), tag_name.len)) {
+        return false;
+      }
 
       // Otherwise, dig deeper and queue implicit end tags (to be nice in
       // the case of malformed rsx)
-      if (std::find(tags.begin(), tags.end(), next_tag) != tags.end()) {
-        tags.pop_back();
-        lexer->result_symbol = IMPLICIT_END_TAG;
-        return true;
+      for (size_t i = 0; i < tags.size(); i++) {
+        if (tags[i].matches(next_type, tag_name.data(), tag_name.len)) {
+          tags.pop_back();
+          lexer->result_symbol = IMPLICIT_END_TAG;
+          return true;
+        }
       }
-    } else if (parent && !parent->can_contain(next_tag)) {
+    } else if (parent && !parent->can_contain(next_type)) {
       tags.pop_back();
       lexer->result_symbol = IMPLICIT_END_TAG;
       return true;
@@ -184,11 +249,16 @@ struct Scanner {
   }
 
   bool scan_start_tag_name(TSLexer *lexer) {
-    string tag_name = scan_tag_name(lexer);
+    ScannedName tag_name;
+    scan_tag_name(lexer, tag_name);
     if (tag_name.empty()) return false;
-    Tag tag = Tag::for_name(tag_name);
-    tags.push_back(tag);
-    switch (tag.type) {
+    TagType type = tag_type_for_name(tag_name.data(), tag_name.len);
+    if (type == CUSTOM) {
+      tags.emplace_back(CUSTOM, tag_name.data(), tag_name.len);
+    } else {
+      tags.emplace_back(type);
+    }
+    switch (type) {
       case SCRIPT:
         lexer->result_symbol = SCRIPT_START_TAG_NAME;
         break;
@@ -203,10 +273,11 @@ struct Scanner {
   }
 
   bool scan_end_tag_name(TSLexer *lexer) {
-    string tag_name = scan_tag_name(lexer);
+    ScannedName tag_name;
+    scan_tag_name(lexer, tag_name);
     if (tag_name.empty()) return false;
-    Tag tag = Tag::for_name(tag_name);
-    if (!tags.empty() && tags.back() == tag) {
+    TagType type = tag_type_for_name(tag_name.data(), tag_name.len);
+    if (!tags.empty() && tags.back().matches(type, tag_name.data(), tag_name.len)) {
       tags.pop_back();
       lexer->result_symbol = END_TAG_NAME;
     } else {
@@ -229,7 +300,7 @@ struct Scanner {
   }
 
   bool scan(TSLexer *lexer, const bool *valid_symbols) {
-    while (iswspace(lexer->lookahead)) {
+    while (is_space_fast(lexer->lookahead)) {
       lexer->advance(lexer, true);
     }
 
